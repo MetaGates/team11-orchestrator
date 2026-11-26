@@ -6,7 +6,7 @@ import { parseSqliteUtc } from "./scoring.js";
  *
  * Upgrades over v1 flat 5%/week:
  * - 14-day grace period: recently-reinforced entries don't decay at all
- * - Usage-weighted: reinforce() adds +20% confidence (capped at 1.0) instead of resetting the timer
+ * - Explicit verification adds up to 20 percentage points of confidence and restarts the timer
  * - Contradiction-aware: the contradictions table flags conflicts; decay does NOT overwrite
  *
  * Still below 50% => flagged stale. Below 25% => archived (superseded_by = -1).
@@ -15,8 +15,13 @@ import { parseSqliteUtc } from "./scoring.js";
 const DECAY_RATE = 0.05; // 5% per week after grace period
 const STALE_THRESHOLD = 0.5; // Flag at 50%
 const ARCHIVE_THRESHOLD = 0.25; // Archive at 25%
-const GRACE_PERIOD_DAYS = 14; // Entries touched within N days don't decay
+const GRACE_PERIOD_DAYS = 14; // Time since creation or explicit confirmation
 const REINFORCE_BUMP = 0.2; // Each reinforcement adds 20% (capped at 1.0)
+
+export function findingStatus(successor: number | null): "current" | "archived" | "superseded" {
+  if (successor === -1) return "archived";
+  return successor ? "superseded" : "current";
+}
 
 export interface DecayResult {
   updated: number;
@@ -41,8 +46,7 @@ export interface DecayResult {
  * (the old `currentConfidence * 0.95^weeks` re-fed the persisted decayed score
  * back in while weeksAfterGrace was re-measured from the same fixed boundary,
  * so day-28-twice gave 0.95^2*... = 0.814 instead of the intended 0.9025).
- * reinforce() / touchOnRead() advance last_reinforced, which is what actually
- * resets the decay clock.
+ * Explicit reinforcement advances last_reinforced and resets the decay clock.
  *
  * `currentConfidence` is retained in the signature for call-site compatibility
  * but is intentionally NOT used in the decay math (see above).
@@ -89,10 +93,9 @@ export function runDecay(db: Database.Database): DecayResult {
   const archivedEntries: DecayResult["archivedEntries"] = [];
 
   const updateStmt = db.prepare(
-    `UPDATE findings SET confidence_score = ? WHERE id = ?`,
-  );
-  const archiveStmt = db.prepare(
-    `UPDATE findings SET superseded_by = -1 WHERE id = ?`,
+    `UPDATE findings SET confidence_score = ?,
+       superseded_by = CASE WHEN ? THEN -1 ELSE superseded_by END
+       WHERE id = ? AND COALESCE(superseded_by, 0) = 0 AND last_reinforced IS ?`,
   );
 
   for (const f of findings) {
@@ -116,10 +119,10 @@ export function runDecay(db: Database.Database): DecayResult {
     if (!changed) {
       continue;
     }
-    updateStmt.run(newConfidence, f.id);
+    // An explicit correction or verification by another process can win after the SELECT.
+    if (!updateStmt.run(newConfidence, Number(newConfidence < ARCHIVE_THRESHOLD), f.id, f.last_reinforced).changes) continue;
     updated++;
     if (newConfidence < ARCHIVE_THRESHOLD) {
-      archiveStmt.run(f.id);
       archived++;
       archivedEntries.push({
         id: f.id,
@@ -145,9 +148,7 @@ export function runDecay(db: Database.Database): DecayResult {
  * Adds REINFORCE_BUMP (20%) to current confidence, capped at 1.0.
  * Resets last_reinforced to now — entry re-enters grace period.
  *
- * Called when an agent re-confirms a fact (via [REINFORCED] marker) OR
- * when memory tools like recall_context/search_memory return the entry
- * (usage-weighted reinforcement — access IS confirmation).
+ * Called when an agent explicitly re-confirms a fact.
  */
 export function reinforce(db: Database.Database, findingId: number): void {
   db.prepare(
@@ -160,35 +161,10 @@ export function reinforce(db: Database.Database, findingId: number): void {
 }
 
 /**
- * Touch a finding on read — lighter than full reinforce.
- *
- * Used by recall_context / search_memory / get_file_summary when they
- * return an entry. Updates last_reinforced so the entry re-enters grace
- * period, but does NOT bump confidence_score — read access is a weaker
- * signal than an explicit [REINFORCED] marker.
- *
- * DESIGN NOTE (grace-timer immortality, decay audit 2026-05-29):
- * Because this resets last_reinforced on EVERY read, any entry that keeps
- * getting returned by search/recall re-enters the 14-day grace window forever
- * and can never decay — i.e. frequently-read entries are effectively immortal.
- * This is PARTLY BY DESIGN ("access IS reinforcement" — a fact the team keeps
- * looking up is presumably still relevant). The tension: last_reinforced is
- * doing double duty as both the ranking-recency signal AND the decay clock, so
- * we can't suppress the immortality here without also degrading recency ranking
- * or weakening the intended reinforcement semantics. The real fix is a SCHEMA
- * change — split last_accessed (drives recency in scoring.ts) from
- * last_reinforced (drives decay here) and only let explicit reinforce() / the
- * [REINFORCED] marker move the decay clock. That is intentionally DEFERRED (no
- * migration in this pass); a throttle in-file would be a risky behavior change
- * to a by-design path, so it is not applied here.
+ * Keep access analytics independent of the evidence and confidence timestamps.
  */
 export function touchOnRead(db: Database.Database, findingId: number): void {
-  db.prepare(
-    `UPDATE findings SET
-       last_reinforced = datetime('now'),
-       updated_at = datetime('now')
-     WHERE id = ?`,
-  ).run(findingId);
+  touchManyOnRead(db, [findingId]);
 }
 
 /**
@@ -201,8 +177,8 @@ export function touchManyOnRead(
 ): void {
   if (findingIds.length === 0) return;
   const stmt = db.prepare(`UPDATE findings SET
-       last_reinforced = datetime('now'),
-       updated_at = datetime('now')
+       accessed_at = datetime('now'),
+       access_count = COALESCE(access_count, 0) + 1
      WHERE id = ?`);
   const txn = db.transaction((ids: number[]) => {
     for (const id of ids) stmt.run(id);
@@ -214,15 +190,15 @@ export function touchManyOnRead(
  * Restore an archived finding (un-archive).
  * Resets confidence to 1.0 and clears the archive marker.
  */
-export function restore(db: Database.Database, findingId: number): void {
-  db.prepare(
+export function restore(db: Database.Database, findingId: number): boolean {
+  return db.prepare(
     `UPDATE findings SET
        superseded_by = NULL,
        confidence_score = 1.0,
        last_reinforced = datetime('now'),
        updated_at = datetime('now')
-     WHERE id = ?`,
-  ).run(findingId);
+     WHERE id = ? AND superseded_by = -1`,
+  ).run(findingId).changes > 0;
 }
 
 /**

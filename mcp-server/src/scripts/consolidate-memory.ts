@@ -674,22 +674,25 @@ async function main(): Promise<void> {
     let appliedRewrites = 0;
     if (args.execute) {
       const supersedeStmt = db.prepare(
-        `UPDATE findings SET superseded_by = ?, updated_at = datetime('now')
-         WHERE id = ? AND (superseded_by IS NULL OR superseded_by = 0)`,
+        `UPDATE findings SET superseded_by = @keeper, updated_at = datetime('now')
+         WHERE id = @old AND COALESCE(superseded_by, 0) = 0 AND EXISTS (
+           SELECT 1 FROM findings WHERE id = @keeper AND COALESCE(superseded_by, 0) = 0
+         )`,
       );
       const updateContentStmt = db.prepare(
-        `UPDATE findings SET content = ?, updated_at = datetime('now') WHERE id = ?`,
+        `UPDATE findings SET content = ?, updated_at = datetime('now')
+         WHERE id = ? AND COALESCE(superseded_by, 0) = 0`,
       );
 
       for (const item of dedupePlan) {
         for (const dup of item.superseded) {
-          const r = supersedeStmt.run(item.keeper.id, dup.id);
+          const r = supersedeStmt.run({ keeper: item.keeper.id, old: dup.id });
           appliedSupersedes += r.changes;
         }
       }
 
       for (const item of rewritePlan) {
-        updateContentStmt.run(item.new_content, item.id);
+        if (!updateContentStmt.run(item.new_content, item.id).changes) continue;
         appliedRewrites++;
         // Keep the vector index consistent: re-embed the rewritten title+content
         // (storeEmbedding hashes content and skips if unchanged, so this is safe

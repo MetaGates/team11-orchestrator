@@ -193,13 +193,13 @@ The project prompt supplements the generic prompt — it never contradicts it. I
 
 Knowledge entries in `.team11/knowledge/*.md`, Discovered Facts in `hive.md`, and pheromone trails have a confidence score that decays over time unless reinforced.
 
-### Confidence Decay (v2, 2026-04-22)
+### Confidence decay and corrections
 
-The memory DB uses a **usage-weighted + grace-period** model. See `.team11/mcp-server/src/decay.ts` for the implementation.
+The memory DB measures time since creation or explicit verification. See `.team11/mcp-server/src/decay.ts` for the implementation.
 
-- **Grace period:** entries touched within 14 days don't decay at all
-- **Decay rate after grace:** 5% weekly decay on untouched entries
-- **Access IS reinforcement:** `recall_context`, `search_memory`, and `get_detail` tools all bump `last_reinforced` on every returned entry — agents don't need explicit `[REINFORCED]` markers for routine access
+- **Grace period.** Entries created or verified within 14 days retain their confidence.
+- **Decay after grace.** Confidence decays by 5% weekly until verification.
+- **Access statistics.** Recall, search, and detail reads record usage. Use `reinforce_finding` after verifying the evidence.
 - **Explicit `[OUTBOX:REINFORCED] {"fact_id": N}`:** pair agents emit this JSON marker in their pair log when they re-confirm a fact. The carrier applies it as +20% confidence (capped at 1.0) plus `last_reinforced = now`. (A prose `[REINFORCED] …` line without a fact id is only surfaced to `_surfaced.md` — it resets nothing)
 - **Flagging:** Entries at or below **50% confidence** are auto-flagged for re-verification. The CEO includes these in `/team11 health` output
 - **Archival:** Entries at or below **25% confidence** are archived (`superseded_by = -1`). Archived entries can be restored if a pair re-confirms them via `restore_finding`
@@ -209,8 +209,8 @@ The memory DB uses a **usage-weighted + grace-period** model. See `.team11/mcp-s
 ```
 [NEW] → confidence 100% (just discovered)
   ↓ (within 14-day grace period — no decay)
-[FRESH] → confidence 100% (recently used or confirmed)
-  ↓ (no touch for 14+ days, then 5% weekly decay starts)
+[FRESH] → confidence 100% (recently created or confirmed)
+  ↓ (after 14 days without verification, 5% weekly decay starts)
 [ACTIVE] → confidence 50-100% (healthy)
   ↓ (no reinforcement for ~14 more weeks)
 [FLAGGED] → confidence 25-50% (needs re-verification)
@@ -224,7 +224,7 @@ The memory DB uses a **usage-weighted + grace-period** model. See `.team11/mcp-s
 
 - Agents write `[OUTBOX:REINFORCED] {"fact_id": 1234}` in their pair log when they re-encounter a known fact; the carrier applies the confidence bump + timer reset. A prose `[REINFORCED] F001: …` line is surfaced only.
 - Agents write `[OUTBOX:CONTRADICTION] {"claim_a", "source_a", "claim_b", "source_b"}` when their finding contradicts an existing entry; the carrier inserts a `contradictions` row (does NOT overwrite; flags for review). A prose `[CONTRADICTION]` line is surfaced only.
-- Reads via `recall_context` / `search_memory` automatically bump `last_reinforced`. No explicit markers needed for routine access.
+- Once a correction is confirmed, call `store_finding` with the corrected content, a specific `source_file` reference, and `supersedes` listing every obsolete entry ID. Default recall then uses the correction. To trace a change, call `get_detail` with `include_history: true` or use the history option in `search_memory`.
 
 ### Secretary (OUTBOX processor)
 

@@ -66,20 +66,20 @@ With memory: `recall_context()` returns ~8K tokens of curated, relevant knowledg
 | Tool | Description |
 |------|-------------|
 | `recall_context` | **Primary tool.** Retrieve relevant context for a task. Hybrid FTS5 + vector search, scored and token-budgeted. |
-| `get_detail` | Get full content of a specific entry by ID (after recall_context returns summaries). |
+| `get_detail` | Read an entry by ID with its current, archived or superseded status. Set `include_history: true` to see linked revisions and their sources. |
 
 ### Store
 | Tool | Description |
 |------|-------------|
-| `store_finding` | Store a finding, decision, gotcha, or fact. Auto-generates embedding. |
-| `store_decision` | Store a decision with rationale. Sets confidence=high, importance=0.8. |
+| `store_finding` | Store a finding, decision, gotcha, or fact. To correct prior entries, also supply their IDs in `supersedes` and a specific evidence reference in `source_file`. The revision and all links commit together. |
+| `store_decision` | Store a decision with rationale. Accepts the same source and correction fields as `store_finding`. Sets confidence=high, importance=0.8. |
 | `store_gotcha` | Store a non-obvious pitfall with evidence. Sets confidence=high, importance=0.7. |
 | `store_pheromone` | Store a pheromone trail after task completion (difficulty, files, gotchas, duration, verdict_breakdown). |
 
 ### Search
 | Tool | Description |
 |------|-------------|
-| `search_memory` | Free-text FTS5 search with optional type filter. |
+| `search_memory` | Search current entries by keyword and optional type. Set `include_history: true` to also search older wording and see each result's status. |
 | `list_recent` | List recent entries by type and time window. |
 | `memory_stats` | Database statistics (counts by type, confidence, recent activity). |
 
@@ -174,7 +174,7 @@ This means searching "character panel" finds `CharacterPanel`.
 
 ## Confidence Decay (v2)
 
-Knowledge decays over time unless reinforced. **v2 (2026-04-22)** adds a **14-day grace period** and makes **access count as reinforcement**. Constants live in `src/decay.ts` (`GRACE_PERIOD_DAYS=14`, `DECAY_RATE=0.05`, `REINFORCE_BUMP=0.2`, `STALE_THRESHOLD=0.5`, `ARCHIVE_THRESHOLD=0.25`):
+Confidence decays after 14 days without explicit confirmation. Constants live in `src/decay.ts`.
 
 ```
 Within 14 days of last_reinforced:  no decay at all (grace period)
@@ -186,9 +186,9 @@ Day 0–14:   100%  — fresh (grace)
 ~Week 30:   ~24%  — ARCHIVED (≤25%, superseded_by = -1)
 ```
 
-Reinforcement is two-pronged:
-- **Explicit:** agents log `[REINFORCED]` (or `[OUTBOX:REINFORCED]`) in their pair logs; the Secretary calls `reinforce_finding`, which **adds +20% confidence (capped at 1.0)** and resets the decay clock.
-- **Implicit:** every `recall_context` / `search_memory` / `get_detail` that returns an entry bumps its `last_reinforced` — routine access keeps live knowledge fresh with no marker needed.
+Verified evidence can be recorded with `reinforce_finding` or a structured `[OUTBOX:REINFORCED]` marker naming the finding ID. Verification adds up to 20 percentage points of confidence and resets the clock. Search, recall and detail reads update access statistics.
+
+For example, if the operator reverses an earlier decision recorded twice, call `store_finding` with `type: "decision"`, the new title and content, `source_file: "decisions.md#2026-11-26"`, and `supersedes: [17, 38]`. The title and evidence reference identify the revision. Repeating the same correction is safe. A conflicting successor or missing predecessor rejects the entire change. Agents can follow the linked IDs to read the original wording.
 
 `run_decay` (called at `/team11 standdown`) recomputes all scores, flags entries ≤50%, archives entries ≤25%, and runs summary-cache GC. Archival is reversible via `restore_finding`.
 

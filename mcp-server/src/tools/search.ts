@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import { extractKeywords, buildFtsQuery } from "../tokenize.js";
-import { runDecay, reinforce, restore, touchManyOnRead } from "../decay.js";
+import { findingStatus, runDecay, reinforce, restore, touchManyOnRead } from "../decay.js";
 
 export function registerSearchTools(
   server: McpServer,
@@ -32,8 +32,10 @@ export function registerSearchTools(
         .optional()
         .default("all"),
       limit: z.number().optional().default(20),
+      include_history: z.boolean().optional().default(false)
+        .describe("Also search superseded and archived records, labeled with their status."),
     },
-    async ({ query, type_filter, limit }) => {
+    async ({ query, type_filter, limit, include_history }) => {
       const keywords = extractKeywords(query);
       if (keywords.length === 0) {
         return {
@@ -47,19 +49,14 @@ export function registerSearchTools(
       }
 
       const ftsQuery = buildFtsQuery(keywords);
-      // Exclude archived (superseded_by = -1) AND consolidate merge-losers
-      // (superseded_by = positive keeper id). Mirrors recall.ts:58 — the single
-      // active predicate every other tool uses. Without it, archived rows are
-      // returned AND the touchManyOnRead below would reset their decay timer,
-      // un-archiving them.
       let sql = `
         SELECT f.*, bm25(findings_fts, 10.0, 1.0, 2.0) as relevance
         FROM findings_fts fts
         JOIN findings f ON f.id = fts.rowid
         WHERE findings_fts MATCH ?
-          AND (f.superseded_by IS NULL OR f.superseded_by = 0)
       `;
       const params: any[] = [ftsQuery];
+      if (!include_history) sql += " AND COALESCE(f.superseded_by, 0) = 0";
 
       if (type_filter && type_filter !== "all") {
         sql += ` AND f.type = ?`;
@@ -69,11 +66,8 @@ export function registerSearchTools(
       sql += ` ORDER BY relevance LIMIT ?`;
       params.push(limit);
 
-      const results = db.prepare(sql).all(...params) as Array<{ id: number }>;
-
-      // Usage-weighted decay: touching returned entries bumps last_reinforced
-      // so they re-enter the 14-day grace period (see decay.ts). Safe to touch
-      // all results — the query above already excludes archived/superseded rows.
+      const rows = db.prepare(sql).all(...params) as Array<{ id: number; superseded_by: number | null }>;
+      const results = rows.map((r) => ({ ...r, status: findingStatus(r.superseded_by) }));
       touchManyOnRead(db, results.map((r) => r.id));
 
       return {
@@ -237,12 +231,12 @@ export function registerSearchTools(
       id: z.number().describe("Finding ID to restore"),
     },
     async ({ id }) => {
-      restore(db, id);
+      const restored = restore(db, id);
       return {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({ restored: true, id }),
+            text: JSON.stringify({ restored, id }),
           },
         ],
       };
